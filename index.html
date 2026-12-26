@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS Camera</title>
+<style>
+:root{--bg:#e9eef0;--card:#fff;--ink:#14262e;--mute:#5a6d75;--go:#0b6e69;--warn:#9a5b00;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1c22;--card:#182a32;--ink:#e8f0f2;--mute:#9db1b9;--go:#1d8a83;--warn:#f0b24a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;padding:16px;max-width:520px;margin-inline:auto}
+h1{font-size:1.5rem;margin:0 0 12px}
+#gps{background:var(--card);border-left:6px solid var(--warn);padding:12px;margin-bottom:12px}
+#gps.ok{border-color:var(--go)}
+#gps b{font-size:1.25rem;display:block}
+label{display:block;margin:10px 0;color:var(--mute)}
+input[type=text],textarea{display:block;width:100%;padding:10px;margin-top:4px;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--mute);border-radius:6px}
+button{width:100%;padding:15px;margin-top:8px;font:600 1rem system-ui,sans-serif;border:0;border-radius:8px;background:var(--go);color:#fff}
+button:disabled{opacity:.4}
+canvas{width:100%;margin-top:14px;border-radius:6px}
+[hidden]{display:none!important}
+#msg{color:var(--warn)}
+</style>
+</head>
+<body>
+<h1>GPS Camera</h1>
+<div id="gps" role="status"><b id="acc">Finding you…</b><span id="pos">Allow location access. Open sky works best.</span></div>
+<label>Note printed on the photo<input type="text" id="note" maxlength="60"></label>
+<label>Address (filled automatically, you can fix it)<textarea id="addr" rows="2"></textarea></label>
+<label><input type="checkbox" id="any"> Let me shoot with a weak or old location</label>
+<button id="shoot" disabled>Take photo</button>
+<input type="file" id="file" accept="image/*" capture="environment" hidden>
+<p id="msg" role="alert"></p>
+<canvas id="c" hidden></canvas>
+<button id="save" hidden>Save photo</button>
+
+<script>
+const $=id=>document.getElementById(id);
+let best=null, shot=null, photo=null, map=null, asked=null;
+
+const fresh=p=>p&&Date.now()-p.timestamp<60000;
+const good=p=>fresh(p)&&p.coords.accuracy<=30;
+
+function show(){
+  if(best){
+    $('acc').textContent=(good(best)?'Ready, ':'Waiting, ')+'±'+Math.round(best.coords.accuracy)+' m'+(fresh(best)?'':' (old)');
+    $('pos').textContent=best.coords.latitude.toFixed(6)+', '+best.coords.longitude.toFixed(6);
+  }
+  $('gps').className=good(best)?'ok':'';
+  $('shoot').disabled=!(good(best)||(best&&$('any').checked));
+}
+
+async function lookup(p){
+  const {latitude:a,longitude:o}=p.coords;
+  if(asked&&Math.abs(a-asked[0])+Math.abs(o-asked[1])<0.0005)return;
+  if(asked&&Date.now()-asked[2]<5000)return;
+  asked=[a,o,Date.now()];
+  try{
+    const r=await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${a}&lon=${o}`);
+    const j=await r.json();
+    if(document.activeElement!==$('addr')&&j.display_name)$('addr').value=j.display_name;
+  }catch(e){$('addr').placeholder='Address unavailable. Type it here.';}
+}
+
+if(navigator.geolocation){
+  navigator.geolocation.watchPosition(p=>{
+    if(!best||p.timestamp-best.timestamp>30000||p.coords.accuracy<=best.coords.accuracy){best=p;lookup(p);}
+    show();
+  },e=>{$('msg').textContent=e.code===1?'Location is blocked. Allow it in your browser’s site settings, then reload.':'No location yet. Turn on GPS and move to an open area.';},
+  {enableHighAccuracy:true,maximumAge:0,timeout:30000});
+}else $('msg').textContent='This browser cannot read location.';
+setInterval(show,3000);
+$('any').onchange=show;
+
+const load=(src,cors)=>new Promise((ok,no)=>{const i=new Image();if(cors)i.crossOrigin='anonymous';i.onload=()=>ok(i);i.onerror=no;i.src=src;});
+
+async function makeMap(lat,lon){
+  const z=16,n=2**z,r=lat*Math.PI/180;
+  const x=(lon+180)/360*n, y=(1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*n;
+  const m=document.createElement('canvas');m.width=m.height=256;
+  const g=m.getContext('2d'),jobs=[];
+  for(let i=-1;i<=1;i++)for(let j=-1;j<=1;j++){
+    const tx=Math.floor(x)+i,ty=Math.floor(y)+j;
+    jobs.push(load(`https://tile.openstreetmap.org/${z}/${tx}/${ty}.png`,true)
+      .then(t=>g.drawImage(t,128+(tx-x)*256,128+(ty-y)*256)));
+  }
+  try{await Promise.all(jobs);}catch(e){return null;}
+  g.fillStyle='#e0372c';g.beginPath();g.arc(128,128,11,0,7);g.fill();
+  g.lineWidth=4;g.strokeStyle='#fff';g.stroke();
+  g.fillStyle='#fffc';g.fillRect(0,234,256,22);
+  g.fillStyle='#000';g.font='15px sans-serif';g.fillText('© OpenStreetMap',6,250);
+  return m;
+}
+
+function wrap(g,text,width,max){
+  const lines=[];let line='';
+  for(const w of text.split(/\s+/)){
+    const t=line?line+' '+w:w;
+    if(line&&g.measureText(t).width>width){lines.push(line);line=w;}else line=t;
+  }
+  if(line)lines.push(line);
+  if(lines.length>max){lines.length=max;lines[max-1]+='…';}
+  return lines;
+}
+
+function draw(){
+  if(!photo)return;
+  const s=Math.min(1,1600/Math.max(photo.width,photo.height));
+  const c=$('c'),W=c.width=Math.round(photo.width*s),H=c.height=Math.round(photo.height*s),g=c.getContext('2d');
+  g.drawImage(photo,0,0,W,H);
+  const u=Math.min(W,H)/100,pad=2*u,side=map?26*u:0,tx=pad*2+side+(map?pad:0),tw=W-tx-pad*2;
+  g.font=`${3*u}px sans-serif`;
+  const {latitude:a,longitude:o,accuracy}=shot.p.coords;
+  let lines=wrap(g,$('addr').value||'Address not available',tw,3);
+  lines.push(`Lat ${a.toFixed(6)}°  Long ${o.toFixed(6)}°  ±${Math.round(accuracy)} m`,shot.time);
+  if($('note').value)lines.push(...wrap(g,'Note: '+$('note').value,tw,2));
+  const lh=4.1*u,bh=Math.max(side,lines.length*lh)+pad*2,top=H-pad-bh;
+  g.fillStyle='rgba(12,26,32,.74)';g.fillRect(pad,top,W-pad*2,bh);
+  if(map)g.drawImage(map,pad*2,top+pad,side,side);
+  g.fillStyle='#fff';g.textBaseline='top';
+  lines.forEach((l,i)=>g.fillText(l,tx,top+pad+i*lh,tw));
+}
+
+$('shoot').onclick=()=>{
+  shot={p:best,time:new Date().toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'})+' '+
+    new Intl.DateTimeFormat('en',{timeZoneName:'longOffset'}).formatToParts(new Date()).pop().value};
+  $('file').value='';$('file').click();
+};
+$('file').onchange=async()=>{
+  const f=$('file').files[0];if(!f)return;
+  $('msg').textContent='Stamping…';
+  const url=URL.createObjectURL(f);
+  try{
+    photo=await load(url);
+    map=await makeMap(shot.p.coords.latitude,shot.p.coords.longitude);
+    draw();$('c').hidden=$('save').hidden=false;
+    $('msg').textContent=map?'':'Map could not load, so the photo is stamped without it.';
+  }catch(e){$('msg').textContent='Could not read that photo. Try taking it again.';}
+  URL.revokeObjectURL(url);
+};
+$('note').oninput=$('addr').oninput=draw;
+$('save').onclick=()=>$('c').toBlob(b=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(b);a.download='GPS_'+Date.now()+'.jpg';a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+},'image/jpeg',.85);
+</script>
+</body>
+</html>
